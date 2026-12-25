@@ -20,7 +20,6 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
-import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -38,12 +37,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.OutputStreamWriter
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -55,6 +49,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private val white = Color.rgb(244, 244, 246)
     private val muted = Color.rgb(170, 169, 174)
     private val executor = Executors.newSingleThreadExecutor()
+    private val client = WebsiteTranslateClient()
     private var languages = listOf(
         "en" to "Английский", "ru" to "Русский", "de" to "Немецкий",
         "fr" to "Французский", "es" to "Испанский", "it" to "Итальянский",
@@ -65,9 +60,13 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private var page = "text"
     private var source = languages[0]
     private var target = languages[1]
+    private var autoDetectSource = true
+    private var detectedSource: Pair<String, String>? = null
+    private var textRequest = 0
     private var inputText = ""
     private var outputText = ""
     private var input: EditText? = null
+    private var resultView: View? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private data class Conversation(val original: String, val translated: String, val left: Boolean, val targetCode: String)
@@ -83,7 +82,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         try {
             val cached = prefs.getString("languages", null)
                 ?: assets.open("languages.json").bufferedReader().use { it.readText() }
-            languages = WebsiteTranslateClient.parseLanguages(cached)
+            languages = client.parseLanguages(cached)
         } catch (_: Exception) { }
         tts = TextToSpeech(this, this)
         window.statusBarColor = bg
@@ -91,8 +90,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         draw()
         executor.execute {
             try {
-                val raw = WebsiteTranslateClient.fetchLanguages()
-                val updated = WebsiteTranslateClient.parseLanguages(raw)
+                val raw = client.fetchLanguages()
+                val updated = client.parseLanguages(raw)
                 prefs.edit().putString("languages", raw).apply()
                 runOnUiThread { languages = updated }
             } catch (_: Exception) {
@@ -111,6 +110,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) { ttsReady = status == TextToSpeech.SUCCESS }
 
     private fun draw() {
+        input = null
+        resultView = null
         val all = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg) }
         all.setOnApplyWindowInsetsListener { view, insets ->
             view.setPadding(0, insets.systemWindowInsetTop, 0, insets.systemWindowInsetBottom)
@@ -177,10 +178,21 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun textPage() {
         val box = column(card, 28).apply { setPadding(dp(18), dp(12), dp(18), dp(16)) }
         val lang = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        lang.addView(btn(source.second.uppercase(), card, white, 16) { choose(true) }, LinearLayout.LayoutParams(0, dp(56), 1f))
+        lang.addView(btn(if (autoDetectSource) "АВТО" else source.second.uppercase(), card, white, 16) { choose(true) }.apply {
+            contentDescription = if (autoDetectSource) "Определить язык" else source.second
+        }, LinearLayout.LayoutParams(0, dp(56), 1f))
         lang.addView(arrow(false).apply {
             contentDescription = "Поменять языки"
-            setOnClickListener { inputText = input?.text?.toString().orEmpty(); val old = source; source = target; target = old; draw() }
+            setOnClickListener {
+                inputText = input?.text?.toString().orEmpty()
+                val old = if (autoDetectSource) detectedSource else source
+                if (old == null) {
+                    toast("Сначала переведите текст, чтобы определить язык")
+                } else {
+                    source = target; target = old; autoDetectSource = false
+                    detectedSource = null; outputText = ""; textRequest++; draw()
+                }
+            }
         }, LinearLayout.LayoutParams(dp(62), dp(56)))
         lang.addView(btn(target.second.uppercase(), card, white, 16) { choose(false) }, LinearLayout.LayoutParams(0, dp(56), 1f))
         box.addView(lang)
@@ -190,10 +202,21 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             setTextColor(white); setHintTextColor(Color.rgb(151,150,154)); gravity = Gravity.TOP
             background = rounded(card, 0); minLines = 5; maxLines = 8
             setPadding(0, dp(14), 0, dp(7))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    inputText = s?.toString().orEmpty()
+                    detectedSource = null
+                    outputText = ""
+                    resultView?.visibility = View.GONE
+                    textRequest++
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
         }
         box.addView(input, LinearLayout.LayoutParams(MATCH, WRAP))
         val actions = LinearLayout(this)
-        actions.addView(btn("🎙 Голос", raised, white, 16) { speechSide = null; speech(source.first) }, LinearLayout.LayoutParams(0, dp(50), 1f))
+        actions.addView(btn("🎙 Голос", raised, white, 16) { speechSide = null; speech(if (autoDetectSource) null else source.first) }, LinearLayout.LayoutParams(0, dp(50), 1f))
         actions.addView(gap(9), LinearLayout.LayoutParams(dp(9), 1))
         actions.addView(btn("Перевести", coral, Color.WHITE, 16) { translateFromInput() }, LinearLayout.LayoutParams(0, dp(50), 1f))
         box.addView(actions)
@@ -202,11 +225,22 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     private fun resultBox() {
-        body.addView(gap(14))
+        val result = column(bg, 0)
+        resultView = result
+        result.addView(gap(14))
         val box = column(card, 28).apply { setPadding(dp(18), dp(18), dp(18), dp(15)) }
+        if (autoDetectSource) {
+            detectedSource?.let {
+                box.addView(label("Определён язык: ${it.second}", 15, muted))
+                box.addView(gap(8))
+            }
+        }
         box.addView(label(outputText, 28, white))
         val row = LinearLayout(this).apply { setPadding(0, dp(14), 0, 0) }
-        row.addView(btn("🔊 Оригинал", raised, white, 14) { speak(inputText, source.first) }, LinearLayout.LayoutParams(0, dp(46), 1f))
+        row.addView(btn("🔊 Оригинал", raised, white, 14) {
+            val language = if (autoDetectSource) detectedSource?.first else source.first
+            if (language != null) speak(inputText, language)
+        }, LinearLayout.LayoutParams(0, dp(46), 1f))
         row.addView(gap(8), LinearLayout.LayoutParams(dp(8), 1))
         row.addView(btn("🔊 Перевод", raised, white, 14) { speak(outputText, target.first) }, LinearLayout.LayoutParams(0, dp(46), 1f))
         box.addView(row)
@@ -215,9 +249,10 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         resultActions.addView(gap(8), LinearLayout.LayoutParams(dp(8), 1))
         resultActions.addView(btn("☆ В избранное", raised, white, 14) { save(true) }, LinearLayout.LayoutParams(0, dp(46), 1f))
         box.addView(resultActions)
-        body.addView(box)
-        body.addView(gap(13))
-        body.addView(label("Без WebView, cookies, учётной записи и AI-перевода.", 14, muted))
+        result.addView(box)
+        result.addView(gap(13))
+        result.addView(label("Без WebView, cookies, учётной записи и AI-перевода.", 14, muted))
+        body.addView(result)
     }
 
     private fun savedPage() {
@@ -335,7 +370,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun choose(isSource: Boolean) {
         if (page == "text") inputText = input?.text?.toString().orEmpty()
-        val available = languages.sortedBy { it.second.lowercase(Locale("ru")) }
+        val allowAuto = isSource && page == "text"
+        val available = (if (allowAuto) listOf("auto" to "Определить язык") else emptyList()) +
+            languages.sortedBy { it.second.lowercase(Locale("ru")) }
         var filtered = available
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), 0) }
         val search = EditText(this).apply { hint = "Найти язык"; setSingleLine(true) }
@@ -355,7 +392,12 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             override fun afterTextChanged(s: Editable?) {}
         })
         list.setOnItemClickListener { _, _, which, _ ->
-            if (isSource) source = filtered[which] else target = filtered[which]
+            val chosen = filtered[which]
+            if (isSource) {
+                if (allowAuto) autoDetectSource = chosen.first == "auto"
+                if (chosen.first != "auto") source = chosen
+            } else target = chosen
+            detectedSource = null; outputText = ""; textRequest++
             dialog.dismiss(); draw()
         }
         dialog.show()
@@ -365,26 +407,37 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun translateFromInput() {
         inputText = input?.text?.toString().orEmpty()
         if (inputText.isBlank()) { toast("Введите текст для перевода"); return }
+        val text = inputText
+        val from = if (autoDetectSource) "auto" else source.first
+        val to = target.first
+        val request = ++textRequest
+        detectedSource = null
         outputText = "Переводим…"; draw()
         executor.execute {
             try {
-                val result = WebsiteTranslateClient.translate(inputText, source.first, target.first)
+                val result = client.translate(text, from, to)
                 runOnUiThread {
-                    outputText = result
+                    if (request != textRequest) return@runOnUiThread
+                    detectedSource = languages.firstOrNull { it.first == result.sourceLanguage }
+                        ?: (result.sourceLanguage to result.sourceLanguage)
+                    outputText = result.text
                     if (prefs.getBoolean("history", false)) save(false)
                     draw()
                 }
             } catch (error: Exception) {
-                runOnUiThread { outputText = ""; draw(); toast(error.message ?: "Ошибка перевода") }
+                runOnUiThread {
+                    if (request != textRequest) return@runOnUiThread
+                    outputText = ""; draw(); toast(error.message ?: "Ошибка перевода")
+                }
             }
         }
     }
 
-    private fun speech(language: String) {
+    private fun speech(language: String?) {
         try {
             startActivityForResult(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.forLanguageTag(language).toLanguageTag())
+                if (language != null) putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.forLanguageTag(language).toLanguageTag())
             }, 3)
         } catch (_: Exception) { toast("Системное распознавание речи недоступно") }
     }
@@ -415,11 +468,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         val to = if (left) target.first else source.first
         executor.execute {
             try {
-                val result = WebsiteTranslateClient.translate(spoken, from, to)
+                val result = client.translate(spoken, from, to)
                 runOnUiThread {
-                    conversation.add(Conversation(spoken, result, left, to))
+                    conversation.add(Conversation(spoken, result.text, left, to))
                     if (page == "dialog") draw()
-                    if (prefs.getBoolean("dialog_speak", false)) speak(result, to)
+                    if (prefs.getBoolean("dialog_speak", false)) speak(result.text, to)
                 }
             } catch (error: Exception) {
                 runOnUiThread { toast(error.message ?: "Ошибка перевода") }
@@ -434,7 +487,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         executor.execute {
             try {
                 val bytes = prepareOcrImage(uri)
-                val recognized = WebsiteTranslateClient.recognize(bytes, "image/jpeg")
+                val recognized = client.recognize(bytes, "image/jpeg")
                 runOnUiThread {
                     photoBusy = false
                     inputText = recognized.first
@@ -550,119 +603,4 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
     }
     private companion object { const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT; const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT }
-}
-
-private object WebsiteTranslateClient {
-    private const val endpoint = "https://translate.yandex.net/api/v1/tr.json/translate"
-    // Captured from the supplied incognito HAR. No cookies, auth, AI, yu/yum, or metrics parameters are used.
-    private const val routeBase64 = "aWQ9MzdhZTlhYzMuNmIwYmZiOGQuOTBmYTdjNjYuNzQ3MjJkNzQ2NTc4NzQtMS0wJnNydj10ci10ZXh0JnJlYXNvbj1wYXN0ZSZmb3JtYXQ9dGV4dCZzdHJhdGVneT0wJmRpc2FibGVfY2FjaGU9JmFqYXg9MQ=="
-    private const val optionsBase64 = "NA=="
-    fun fetchLanguages(): String {
-        val connection = URL("https://translate.yandex.net/api/v1/tr.json/getLangs?ui=ru&srv=tr-text").openConnection() as HttpURLConnection
-        connection.connectTimeout = 15000
-        connection.readTimeout = 15000
-        try {
-            if (connection.responseCode != 200) throw IllegalStateException("Список языков недоступен")
-            return connection.inputStream.bufferedReader().use { it.readText() }
-        } finally { connection.disconnect() }
-    }
-    fun parseLanguages(raw: String): List<Pair<String, String>> {
-        val langs = JSONObject(raw).getJSONObject("langs")
-        val keys = langs.keys()
-        val result = mutableListOf<Pair<String, String>>()
-        while (keys.hasNext()) {
-            val code = keys.next()
-            val name = langs.optString(code)
-            if (name.isNotBlank()) result.add(code to name)
-        }
-        require(result.isNotEmpty())
-        return result
-    }
-    fun recognize(image: ByteArray, mime: String): Pair<String, String> {
-        try {
-            return recognizeRequest(image, mime, null)
-        } catch (error: OcrForbidden) {
-            val sid = fetchSessionId() ?: throw IllegalStateException("Яндекс отклонил распознавание (HTTP 403)")
-            return try {
-                recognizeRequest(image, mime, sid)
-            } catch (_: OcrForbidden) {
-                throw IllegalStateException("Яндекс отклонил распознавание (HTTP 403)")
-            }
-        }
-    }
-    private class OcrForbidden : Exception()
-    private fun fetchSessionId(): String? {
-        val connection = URL("https://translate.yandex.ru/").openConnection() as HttpURLConnection
-        connection.connectTimeout = 15000
-        connection.readTimeout = 15000
-        connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36")
-        try {
-            if (connection.responseCode != 200) return null
-            val html = connection.inputStream.bufferedReader().use { it.readText() }
-            return Regex("\"SID\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-        } finally { connection.disconnect() }
-    }
-    private fun recognizeRequest(image: ByteArray, mime: String, sid: String?): Pair<String, String> {
-        val boundary = "TranslatorBoundary"
-        val url = "https://translate.yandex.net/ocr/v1.1/recognize?srv=tr-image&lang=%2A&rotate=auto" +
-            if (sid == null) "" else "&sid=" + enc(sid)
-        val connection = URL(url).openConnection() as HttpURLConnection
-        connection.requestMethod = "POST"
-        connection.connectTimeout = 15000
-        connection.readTimeout = 45000
-        connection.doOutput = true
-        connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary)
-        connection.setRequestProperty("Accept", "application/json")
-        connection.setRequestProperty("Origin", "https://translate.yandex.ru")
-        connection.setRequestProperty("Referer", "https://translate.yandex.ru/")
-        connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36")
-        val safeMime = if (mime.matches(Regex("image/[a-zA-Z0-9.+-]+"))) mime else "image/jpeg"
-        try {
-            connection.outputStream.use { out ->
-                out.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\nContent-Type: " + safeMime + "\r\n\r\n").toByteArray(StandardCharsets.UTF_8))
-                out.write(image)
-                out.write(("\r\n--" + boundary + "--\r\n").toByteArray(StandardCharsets.UTF_8))
-            }
-            val status = connection.responseCode
-            if (status == 403) throw OcrForbidden()
-            if (status !in 200..299) throw IllegalStateException("Ошибка распознавания: HTTP " + status)
-            val root = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-            if (root.optString("status") != "success") throw IllegalStateException("Не удалось распознать изображение")
-            val data = root.getJSONObject("data")
-            val blocks = data.optJSONArray("blocks") ?: JSONArray()
-            val lines = mutableListOf<String>()
-            for (i in 0 until blocks.length()) {
-                val boxes = blocks.optJSONObject(i)?.optJSONArray("boxes") ?: continue
-                for (j in 0 until boxes.length()) {
-                    val text = boxes.optJSONObject(j)?.optString("text").orEmpty().trim()
-                    if (text.isNotEmpty()) lines.add(text)
-                }
-            }
-            if (lines.isEmpty()) throw IllegalStateException("На изображении не найден текст")
-            return Pair(lines.joinToString("\n"), data.optString("detected_lang"))
-        } finally {
-            connection.disconnect()
-        }
-    }
-    fun translate(text: String, source: String, target: String): String {
-        val route = decode(routeBase64); val options = decode(optionsBase64)
-        check(!route.startsWith("__HAR_")) { "Не настроен анонимный маршрут перевода" }
-        val url = URL(endpoint + "?" + route + "&source_lang=" + enc(source) + "&target_lang=" + enc(target))
-        val connection = url.openConnection() as HttpURLConnection
-        connection.requestMethod = "POST"; connection.connectTimeout = 15000; connection.readTimeout = 15000; connection.doOutput = true
-        connection.setRequestProperty("Accept", "application/json")
-        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-        connection.setRequestProperty("Origin", "https://translate.yandex.ru")
-        connection.setRequestProperty("Referer", "https://translate.yandex.ru/")
-        connection.setRequestProperty("User-Agent", "Translator/0.5 native Android")
-        try {
-            OutputStreamWriter(connection.outputStream, StandardCharsets.UTF_8).use { it.write("text=" + enc(text) + "&options=" + enc(options)) }
-            val status = connection.responseCode
-            val raw = (if (status in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (status !in 200..299) throw IllegalStateException("Сервер перевода вернул HTTP " + status)
-            return JSONObject(raw).optJSONArray("text")?.optString(0)?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("Сервер не вернул перевод")
-        } finally { connection.disconnect() }
-    }
-    private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
-    private fun decode(value: String) = String(Base64.decode(value, Base64.NO_WRAP), StandardCharsets.UTF_8)
 }

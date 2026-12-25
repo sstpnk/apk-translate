@@ -11,8 +11,8 @@ extensions.configure<ApplicationExtension>("android") {
         applicationId = "tech.stpnk.translate"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.5.0"
+        versionCode = 12
+        versionName = "0.5.1"
     }
 
     compileOptions {
@@ -33,4 +33,10 @@ extensions.configure<ApplicationExtension>("android") {
             )
         }
     }
+}
+
+dependencies {
+    "testImplementation"("junit:junit:4.13.2")
+    "testImplementation"("org.json:json:20240303")
+    "testImplementation"("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
